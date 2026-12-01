@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Star Catch — built from one prompt on make.fun</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; background: #0b1026; overflow: hidden; }
+  #game { display: block; width: 100vw; height: 100vh; touch-action: none; cursor: none; }
+  #hint {
+    position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%);
+    font: 600 15px/1.4 system-ui, sans-serif; color: rgba(255,255,255,.55);
+    letter-spacing: .04em; pointer-events: none; user-select: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="hint">move with mouse / &larr; &rarr; keys &mdash; catch the falling stars</div>
+<script>
+'use strict';
+// Star Catch — a tiny browser game built from one prompt:
+// "Build me a tiny browser game: catch the falling stars"
+// Move the basket, catch stars, build a combo. Miss one and the combo breaks.
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+
+const params = new URLSearchParams(location.search);
+const DEMO = params.get('demo') === '1';
+
+// Seeded RNG so demo captures are reproducible; real play uses Math.random.
+let seed = 20261201;
+function rnd() {
+  if (!DEMO) return Math.random();
+  seed = (seed * 1664525 + 1013904223) >>> 0;
+  return seed / 4294967296;
+}
+
+let W = 0, H = 0, DPR = 1;
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = Math.round(W * DPR); canvas.height = Math.round(H * DPR);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  basket.y = H - 92;
+  basket.x = Math.max(70, Math.min(W - 70, basket.x || W / 2));
+}
+window.addEventListener('resize', resize);
+
+const basket = { x: 0, y: 0, w: 150, h: 26, targetX: 0, speed: 0 };
+const stars = [];
+const sparks = [];
+const bgStars = [];
+for (let i = 0; i < 90; i++) {
+  bgStars.push({ x: rnd(), y: rnd(), r: 0.6 + rnd() * 1.8, p: rnd() * Math.PI * 2, s: 0.4 + rnd() * 1.2 });
+}
+
+let score = 0, combo = 0, bestCombo = 0, lives = 3, caught = 0, missed = 0;
+let over = false, lastSpawn = 0, startAt = performance.now(), now = 0;
+let best = 0;
+try { best = Number(localStorage.getItem('star-catch-best') || 0); } catch (e) { best = 0; }
+
+function spawnStar() {
+  const size = 16 + rnd() * 14;
+  stars.push({
+    x: 40 + rnd() * (W - 80),
+    y: -30,
+    vy: (DEMO ? 500 : 210) + rnd() * (DEMO ? 220 : 160) + Math.min(220, score * 6),
+    size: size, rot: rnd() * Math.PI, vr: (rnd() - 0.5) * 2.2,
+    hue: 42 + rnd() * 12
+  });
+}
+
+function burst(x, y, color) {
+  for (let i = 0; i < 14; i++) {
+    const a = rnd() * Math.PI * 2, sp = 60 + rnd() * 220;
+    sparks.push({ x: x, y: y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 60, life: 0.5 + rnd() * 0.3, t: 0, color: color });
+  }
+}
+
+function drawStar(cx, cy, r, rot, color) {
+  ctx.save();
+  ctx.translate(cx, cy); ctx.rotate(rot);
+  ctx.beginPath();
+  for (let i = 0; i < 10; i++) {
+    const rr = i % 2 === 0 ? r : r * 0.45;
+    const a = -Math.PI / 2 + i * Math.PI / 5;
+    if (i === 0) ctx.moveTo(Math.cos(a) * rr, Math.sin(a) * rr);
+    else ctx.lineTo(Math.cos(a) * rr, Math.sin(a) * rr);
+  }
+  ctx.closePath();
+  ctx.fillStyle = color; ctx.shadowColor = color; ctx.shadowBlur = 18;
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawBasket() {
+  const x = basket.x - basket.w / 2, y = basket.y;
+  ctx.save();
+  ctx.shadowColor = '#ff2e88'; ctx.shadowBlur = 24;
+  const g = ctx.createLinearGradient(x, y, x, y + basket.h + 26);
+  g.addColorStop(0, '#ff5db1'); g.addColorStop(1, '#c4005e');
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.moveTo(x, y);
+  ctx.lineTo(x + basket.w, y);
+  ctx.lineTo(x + basket.w - 14, y + basket.h + 22);
+  ctx.lineTo(x + 14, y + basket.h + 22);
+  ctx.closePath(); ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = 'rgba(255,255,255,.65)'; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(x + 8, y + 10); ctx.lineTo(x + basket.w - 8, y + 10); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(x + 18, y + 24); ctx.lineTo(x + basket.w - 18, y + 24); ctx.stroke();
+  ctx.restore();
+}
+
+function drawBackground(t) {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#0b1026'); g.addColorStop(0.6, '#1b1145'); g.addColorStop(1, '#3a0f4d');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  for (const s of bgStars) {
+    const a = 0.25 + 0.55 * (0.5 + 0.5 * Math.sin(t * s.s + s.p));
+    ctx.globalAlpha = a;
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath(); ctx.arc(s.x * W, s.y * H, s.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  // Moon
+  ctx.fillStyle = '#ffeecf'; ctx.shadowColor = '#ffeecf'; ctx.shadowBlur = 40;
+  ctx.beginPath(); ctx.arc(W - 130, 96, 44, 0, Math.PI * 2); ctx.fill();
+  ctx.shadowBlur = 0;
+  // Ground glow
+  ctx.fillStyle = 'rgba(255,46,136,.10)';
+  ctx.fillRect(0, H - 34, W, 34);
+  ctx.fillStyle = '#2a1a4d'; ctx.fillRect(0, H - 6, W, 6);
+}
+
+function drawHUD() {
+  ctx.textBaseline = 'alphabetic';
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '800 44px system-ui, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText('SCORE ' + score, 28, 175);
+  ctx.font = '700 24px system-ui, sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,.75)';
+  ctx.fillText('BEST ' + Math.max(best, score), 28, 211);
+  if (combo >= 2) {
+    ctx.font = '900 52px system-ui, sans-serif';
+    ctx.fillStyle = '#ffd23f';
+    ctx.shadowColor = '#ffd23f'; ctx.shadowBlur = 22;
+    ctx.textAlign = 'right';
+    ctx.fillText('COMBO x' + combo, W - 28, 66);
+    ctx.shadowBlur = 0;
+  }
+  ctx.textAlign = 'left';
+  for (let i = 0; i < 3; i++) {
+    ctx.font = '28px system-ui, sans-serif';
+    ctx.fillStyle = i < lives ? '#ff5d7a' : 'rgba(255,255,255,.18)';
+    ctx.fillText('\u2764', 28 + i * 36, H - 52);
+  }
+  ctx.font = '700 20px system-ui, sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,.6)';
+  ctx.textAlign = 'right';
+  ctx.fillText('make.fun \u2022 STAR CATCH', W - 28, H - 52);
+  ctx.textAlign = 'left';
+}
+
+function drawOver() {
+  ctx.fillStyle = 'rgba(5,8,24,.72)'; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '900 64px system-ui, sans-serif';
+  ctx.fillText('GAME OVER', W / 2, H / 2 - 40);
+  ctx.font = '700 34px system-ui, sans-serif';
+  ctx.fillStyle = '#ffd23f';
+  ctx.fillText('Score ' + score + '  \u2022  Best combo x' + bestCombo, W / 2, H / 2 + 24);
+  ctx.fillStyle = 'rgba(255,255,255,.8)';
+  ctx.font = '600 24px system-ui, sans-serif';
+  ctx.fillText('click or press R to play again', W / 2, H / 2 + 78);
+  ctx.textAlign = 'left';
+}
+
+function reset() {
+  score = 0; combo = 0; bestCombo = 0; lives = 3; caught = 0; missed = 0;
+  stars.length = 0; sparks.length = 0; over = false; startAt = performance.now();
+}
+
+function update(dt) {
+  if (over) return;
+  // Basket follows mouse target, or autopilot in demo mode.
+  if (DEMO && stars.length) {
+    let lowest = stars[0];
+    for (const s of stars) if (s.y > lowest.y) lowest = s;
+    basket.targetX = lowest.x;
+  }
+  const dx = basket.targetX - basket.x;
+  basket.x += dx * Math.min(1, dt * (DEMO ? 14 : 10));
+  basket.x = Math.max(basket.w / 2 + 8, Math.min(W - basket.w / 2 - 8, basket.x));
+
+  const interval = DEMO ? 280 : Math.max(420, 900 - score * 18);
+  if (now - lastSpawn > interval) { spawnStar(); lastSpawn = now; }
+
+  for (let i = stars.length - 1; i >= 0; i--) {
+    const s = stars[i];
+    s.y += s.vy * dt; s.rot += s.vr * dt;
+    const inBasketX = Math.abs(s.x - basket.x) < basket.w / 2 + 6;
+    const atBasketY = s.y + s.size * 0.5 >= basket.y - 4 && s.y < basket.y + basket.h + 26;
+    if (inBasketX && atBasketY) {
+      score++; caught++; combo++; bestCombo = Math.max(bestCombo, combo);
+      burst(s.x, basket.y, '#ffd23f');
+      stars.splice(i, 1);
+    } else if (s.y - s.size > H) {
+      missed++; combo = 0;
+      if (!DEMO) { lives--; if (lives <= 0) { over = true; if (score > best) { best = score; try { localStorage.setItem('star-catch-best', String(best)); } catch (e) {} } } }
+      stars.splice(i, 1);
+    }
+  }
+  for (let i = sparks.length - 1; i >= 0; i--) {
+    const p = sparks[i]; p.t += dt;
+    if (p.t >= p.life) { sparks.splice(i, 1); continue; }
+    p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 420 * dt;
+  }
+}
+
+let last = performance.now();
+function frame(t) {
+  now = t;
+  const dt = Math.min(0.05, (t - last) / 1000); last = t;
+  update(dt);
+  drawBackground(t / 1000);
+  for (const s of stars) drawStar(s.x, s.y, s.size, s.rot, 'hsl(' + s.hue + ', 100%, 62%)');
+  for (const p of sparks) {
+    ctx.globalAlpha = 1 - p.t / p.life;
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, 3.5, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  drawBasket();
+  drawHUD();
+  if (over) drawOver();
+  requestAnimationFrame(frame);
+}
+
+canvas.addEventListener('pointermove', function (e) { basket.targetX = e.clientX; });
+canvas.addEventListener('pointerdown', function (e) {
+  basket.targetX = e.clientX;
+  if (over) reset();
+});
+window.addEventListener('keydown', function (e) {
+  if (e.key === 'ArrowLeft') basket.targetX = Math.max(70, basket.x - 90);
+  if (e.key === 'ArrowRight') basket.targetX = Math.min(W - 70, basket.x + 90);
+  if ((e.key === 'r' || e.key === 'R') && over) reset();
+});
+
+resize();
+basket.x = W / 2; basket.targetX = W / 2;
+// Demo mode: pre-seed stars at staggered heights so the first catches land
+// within the opening second of the captured gameplay.
+if (DEMO) {
+  for (let i = 0; i < 4; i++) {
+    spawnStar();
+    const s = stars[stars.length - 1];
+    s.y = H * 0.06 + i * H * 0.11;
+    s.x = W / 2 + (i % 2 === 0 ? -260 : 260) + (rnd() - 0.5) * 120;
+  }
+  lastSpawn = performance.now();
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
